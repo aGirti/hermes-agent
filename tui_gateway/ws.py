@@ -193,6 +193,12 @@ class WSTransport:
         #: The served profile home whose skin this peer follows (None = the launch home); see change_watcher.
         self.skin_home: str | None = None
         self._closed = False
+        #: Wall clock of the last client→server frame. The idle reaper releases a resident record's
+        #: untracked (dashboard ``tui``) lease once this stops advancing: an unclean tab teardown can
+        #: leave the socket half-open with no close frame forever (``_closed`` stays False), but a dead
+        #: client stops delivering app-level frames at the source — the heartbeat a live tab never stops
+        #: sending. Stamped in the read loop of :func:`handle_ws`.
+        self.last_client_frame_at = time.time()
         # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
         # calling write(); the timer handle is only ever touched on the loop thread.
         self._token_lock = threading.Lock()
@@ -929,6 +935,11 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         while True:
             try:
                 raw = await lanes.unless_failed(ws.receive_text())
+                # Viewer evidence for the idle lease reaper (see WSTransport.last_client_frame_at):
+                # any client→server frame, heartbeats included, proves a live viewer.
+                # Adaptation (t_ebc01af1): v1.0.0 routes the read through lanes.unless_failed
+                # instead of the pre-refactor _unless_dispatch_failed; intent unchanged.
+                transport.last_client_frame_at = time.time()
                 _note_dashboard_client_activity()
             except _SendFailed:
                 raise

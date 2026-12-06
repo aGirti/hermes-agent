@@ -283,7 +283,7 @@ def _reap_idle_sessions() -> None:
     _enforce_session_cap()
     try:
         if released := _release_idle_session_leases(now):
-            logger.info("Released %d idle Desktop active-session lease(s)", released)
+            logger.info("Released %d idle Desktop/stuck-viewer active-session lease(s)", released)
     except Exception:
         logger.debug("idle lease release failed", exc_info=True)
     _reclaim_orphaned_leases()
@@ -335,12 +335,46 @@ def _repair_missing_ws_orphan_reaps() -> None:
 # through _admit_prompt_turn; a surface that took the chat meanwhile then refuses it, as exclusivity requires.
 _IDLE_LEASE_RELEASE_S = 600.0
 
+# The untracked twin of the Desktop case: a dashboard ``tui`` chat view whose browser tab tore down
+# uncleanly. The WS handler stays parked on a half-open TCP whose close frame never arrives (behind a
+# reverse proxy a dead tab can leave the server-side socket ESTABLISHED indefinitely), so the transport
+# never reads dead, the TTL/LRU reapers exempt the record, _own_live_lease_ids keeps vouching for its
+# lease, and the stored session stays un-adoptable until the whole process restarts. The trustworthy
+# viewer signal is the app-level client heartbeat (``gateway.ping`` at a ~45 s deadline): a live tab
+# keeps delivering frames, a dead one stops at the source no matter what the TCP layer still pretends.
+# A peer that delivered nothing for this long has no viewer behind it.
+_VIEWER_GONE_S = max(0.0, env_float("HERMES_TUI_VIEWER_GONE_S", 300.0))
+
+
+def _ws_viewer_evidence_is_stale(session: dict, now: float) -> bool:
+    """True when every live WS peer of the record stopped delivering client frames past ``_VIEWER_GONE_S``.
+
+    False whenever this arm cannot speak: no live peer at all (those records belong to the PID/TTL/orphan
+    nets), or any live peer without the per-connection client-frame clock (stdio, compute-host relays) —
+    only peers carrying the clock, i.e. browser/Desktop WS viewers, can be proven viewer-gone.
+    """
+    peers = _session_live_transports(session)
+    if not peers:
+        return False
+    stamps = []
+    for peer in peers:
+        stamp = getattr(peer, "last_client_frame_at", None)
+        if stamp is None:
+            return False  # a non-WS live peer: this arm never releases on it
+        stamps.append(float(stamp or 0.0))
+    return all(now - stamp > _VIEWER_GONE_S for stamp in stamps)
+
 
 def _session_lease_is_idle(sid: str, session: dict, now: float) -> bool:
     """A liveness-tracked (Desktop) lease on a record with no turn, build, input wait or delegation in flight,
-    untouched for ``_IDLE_LEASE_RELEASE_S``. A borrowed compute-host token (``enabled=False``) is not ours."""
+    untouched for ``_IDLE_LEASE_RELEASE_S``. A borrowed compute-host token (``enabled=False``) is not ours.
+    An UNtracked lease (the dashboard's ``tui`` chat views) qualifies only on top of that when the record's
+    WS viewer stopped sending any client frame — see :func:`_ws_viewer_evidence_is_stale`; the tracked
+    Desktop arm needs no viewer evidence because #146735 releases it on plain idle."""
     lease = session.get("active_session_lease")
-    if lease is None or not getattr(lease, "track_liveness", False) or not getattr(lease, "enabled", True):
+    if lease is None or not getattr(lease, "enabled", True):
+        return False
+    if not getattr(lease, "track_liveness", False) and not _ws_viewer_evidence_is_stale(session, now):
         return False
     if now - float(session.get("last_active") or 0.0) <= _IDLE_LEASE_RELEASE_S:
         return False
@@ -354,7 +388,8 @@ def _session_lease_is_idle(sid: str, session: dict, now: float) -> bool:
 
 
 def _release_idle_session_leases(now: float | None = None) -> int:
-    """Release the active-session lease of every idle resident Desktop record; returns the count."""
+    """Release the active-session lease of every idle resident Desktop record and of every resident
+    record whose WS viewer stopped sending client frames (see :func:`_session_lease_is_idle`); returns the count."""
     now = time.time() if now is None else now
     with _sessions_lock:
         candidates = [(sid, s) for sid, s in _sessions.items() if s.get("active_session_lease") is not None]
